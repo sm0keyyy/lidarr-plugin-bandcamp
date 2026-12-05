@@ -244,11 +244,22 @@ namespace Lidarr.Plugin.Bandcamp.Test.Indexers.Bandcamp
             Assert.Equal(expectedAlbum, parsed.AlbumTitle);
         }
 
+        // Live-show titles only parse with search criteria, so this checks the built title alone.
+        [Theory]
+        [InlineData("STS9", "2026.04.12. :: Brooklyn Bowl :: Philadelphia, PA", "FLAC", "STS9 - 2026.04.12 :: Brooklyn Bowl :: Philadelphia, PA [WEB] [FLAC]")]
+        [InlineData("STS9", "2019.04.06 :: The Fillmore :: New Orleans, LA", "FLAC", "STS9 - 2019.04.06 :: The Fillmore :: New Orleans, LA [WEB] [FLAC]")]
+        public void BuildReleaseTitle_ShouldDropStrayDotAfterLeadingDate(string artistName, string albumTitle, string formatLabel, string expectedTitle)
+        {
+            Assert.Equal(expectedTitle, BandcampIndexer.BuildReleaseTitle(artistName, albumTitle, formatLabel));
+        }
+
         [Theory]
         [InlineData("Artist Name", "Artist Name - Album Title", "Album Title")]
         [InlineData("Artist Name", "Album Title - Single", "Album Title")]
         [InlineData("Artist Name", "Album Title [EP]", "Album Title")]
         [InlineData("Artist Name", "\"Album Title\"", "Album Title")]
+        [InlineData("STS9", "2026.04.12. :: Brooklyn Bowl :: Philadelphia, PA", "2026.04.12 :: Brooklyn Bowl :: Philadelphia, PA")]
+        [InlineData("Artist Name", "Vol. 2", "Vol. 2")]
         public void NormalizeAlbumTitle_ShouldStripParserHostileNoise(string artistName, string albumTitle, string expected)
         {
             var normalized = BandcampIndexer.NormalizeAlbumTitle(artistName, albumTitle);

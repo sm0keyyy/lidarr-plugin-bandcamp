@@ -854,7 +854,12 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
             return urls;
         }
 
-        private static long ParseSizeBytes(JsonElement sizeMbEl)
+        private static readonly Regex SizeWithUnitRegex = new Regex(
+            @"^(?<value>\d+(?:\.\d+)?)\s*(?<unit>[KMGT]?B)?$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        // Bandcamp's size_mb is a number of MiB, or a string such as "850MB" or "1.9GB".
+        internal static long ParseSizeBytes(JsonElement sizeMbEl)
         {
             try
             {
@@ -871,11 +876,24 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
                         return 0;
                     }
 
-                    var normalized = raw.Trim().Replace("MB", string.Empty, StringComparison.OrdinalIgnoreCase).Trim();
-                    if (double.TryParse(normalized, NumberStyles.Float, CultureInfo.InvariantCulture, out var mb))
+                    var match = SizeWithUnitRegex.Match(raw.Trim());
+                    if (!match.Success ||
+                        !double.TryParse(match.Groups["value"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var amount))
                     {
-                        return (long)(mb * 1024 * 1024);
+                        return 0;
                     }
+
+                    // A bare number keeps the field's MiB meaning.
+                    var multiplier = match.Groups["unit"].Value.ToUpperInvariant() switch
+                    {
+                        "B" => 1d,
+                        "KB" => 1024d,
+                        "GB" => 1024d * 1024 * 1024,
+                        "TB" => 1024d * 1024 * 1024 * 1024,
+                        _ => 1024d * 1024,
+                    };
+
+                    return (long)(amount * multiplier);
                 }
             }
             catch

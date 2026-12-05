@@ -500,6 +500,10 @@ namespace NzbDrone.Core.Indexers.Bandcamp
 
             value = Regex.Replace(value.Trim(), @"\s+", " ");
 
+            // Bandcamp titles like "2026.04.12. :: Venue" carry a stray dot after the date,
+            // which stops Lidarr's parser from finding the artist.
+            value = Regex.Replace(value, @"^(\d{4}\.\d{2}\.\d{2})\.(?=\s|$)", "$1");
+
             if (value.Length >= 2)
             {
                 if ((value[0] == '"' && value[^1] == '"') ||
