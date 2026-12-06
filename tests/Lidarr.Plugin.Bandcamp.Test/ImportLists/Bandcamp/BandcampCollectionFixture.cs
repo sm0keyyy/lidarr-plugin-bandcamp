@@ -263,6 +263,73 @@ namespace Lidarr.Plugin.Bandcamp.Test.ImportLists.Bandcamp
         }
 
         [Fact]
+        public void FetchReturnsOtherPurchasesWhenAnAlbumMetadataSearchFails()
+        {
+            UseLocalCookie();
+            ServeCollection("""
+                {"items":[
+                  {"item_id":10,"item_type":"album","band_name":"Harbor Lights","item_title":"First Light"},
+                  {"item_id":20,"item_type":"album","band_name":"Harbor Lights","item_title":"Second Light"}
+                ]}
+                """);
+            _artists.Setup(x => x.SearchForNewArtist("Harbor Lights")).Returns([Artist("Harbor Lights", ArtistId)]);
+            _albums.Setup(x => x.SearchForNewAlbum("First Light", "Harbor Lights"))
+                .Throws(new SkyHookException("Simulated album metadata failure"));
+            _albums.Setup(x => x.SearchForNewAlbum("Second Light", "Harbor Lights"))
+                .Returns([Album("Second Light", OtherAlbumId, ArtistId)]);
+
+            var item = Assert.Single(_list.Fetch());
+
+            Assert.Equal(OtherAlbumId, item.AlbumMusicBrainzId);
+            var report = Assert.Single(_info.Logs);
+            Assert.Contains("Harbor Lights / First Light", report);
+            Assert.Contains("album metadata search failed", report);
+            Assert.DoesNotContain("Second Light", report);
+            _artists.Verify(x => x.SearchForNewArtist("Harbor Lights"), Times.Once);
+        }
+
+        [Fact]
+        public void FetchCachesFailedArtistSearchAndReturnsOtherArtistsPurchases()
+        {
+            UseLocalCookie();
+            ServeCollection("""
+                {"items":[
+                  {"item_id":10,"item_type":"album","band_name":"Harbor Lights","item_title":"First Light"},
+                  {"item_id":20,"item_type":"album","band_name":"Harbor Lights","item_title":"Second Light"},
+                  {"item_id":30,"item_type":"album","band_name":"Distant Signal","item_title":"Static"}
+                ]}
+                """);
+            _artists.Setup(x => x.SearchForNewArtist("Harbor Lights"))
+                .Throws(new SkyHookException("Simulated artist metadata failure"));
+            _artists.Setup(x => x.SearchForNewArtist("Distant Signal")).Returns([Artist("Distant Signal", OtherArtistId)]);
+            _albums.Setup(x => x.SearchForNewAlbum("Static", "Distant Signal"))
+                .Returns([Album("Static", OtherAlbumId, OtherArtistId)]);
+
+            var item = Assert.Single(_list.Fetch());
+
+            Assert.Equal(OtherAlbumId, item.AlbumMusicBrainzId);
+            var report = Assert.Single(_info.Logs);
+            Assert.Contains("Harbor Lights / First Light (artist metadata search failed)", report);
+            Assert.Contains("Harbor Lights / Second Light (artist metadata search failed)", report);
+            _artists.Verify(x => x.SearchForNewArtist("Harbor Lights"), Times.Once);
+        }
+
+        [Fact]
+        public void FetchPropagatesMetadataSearchCancellation()
+        {
+            UseLocalCookie();
+            ServeCollection("""
+                {"items":[{"item_id":10,"item_type":"album","band_name":"Harbor Lights","item_title":"First Light"}]}
+                """);
+            _artists.Setup(x => x.SearchForNewArtist("Harbor Lights")).Returns([Artist("Harbor Lights", ArtistId)]);
+            var cancelledSearch = new SkyHookException("Search cancelled", new OperationCanceledException());
+            _albums.Setup(x => x.SearchForNewAlbum("First Light", "Harbor Lights")).Throws(cancelledSearch);
+
+            Assert.Same(cancelledSearch, Assert.Throws<SkyHookException>(() => _list.Fetch()));
+            Assert.Empty(_info.Logs);
+        }
+
+        [Fact]
         public void FetchRejectsWholeArtistMonitoringEvenIfSavedWithoutTesting()
         {
             _definition.ShouldMonitor = ImportListMonitorType.EntireArtist;

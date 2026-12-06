@@ -9,6 +9,7 @@ using NzbDrone.Core.Configuration;
 using NzbDrone.Core.Download.Clients.Bandcamp;
 using NzbDrone.Core.Download.Clients.Bandcamp.Session;
 using NzbDrone.Core.MetadataSource;
+using NzbDrone.Core.MetadataSource.SkyHook;
 using NzbDrone.Core.Music;
 using NzbDrone.Core.Parser;
 using NzbDrone.Core.Parser.Model;
@@ -69,7 +70,7 @@ namespace NzbDrone.Core.ImportLists.Bandcamp
             }
 
             var purchases = FetchPurchasesAsync().GetAwaiter().GetResult();
-            var artists = new Dictionary<string, ArtistMetadata?>(StringComparer.OrdinalIgnoreCase);
+            var artists = new Dictionary<string, (ArtistMetadata? Artist, bool SearchFailed)>(StringComparer.OrdinalIgnoreCase);
             var importedAlbums = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var items = new List<ImportListItemInfo>();
             var unmatched = new List<string>();
@@ -89,19 +90,39 @@ namespace NzbDrone.Core.ImportLists.Bandcamp
                     continue;
                 }
 
-                if (!artists.TryGetValue(artistName, out var artist))
+                if (!artists.TryGetValue(artistName, out var artistLookup))
                 {
-                    artist = FindArtist(artistSearch ??= GetMetadataSearch<ISearchForNewArtist>(), artistName);
-                    artists.Add(artistName, artist);
+                    artistSearch ??= GetMetadataSearch<ISearchForNewArtist>();
+                    try
+                    {
+                        artistLookup = (FindArtist(artistSearch, artistName), false);
+                    }
+                    catch (SkyHookException ex) when (ex.GetBaseException() is not OperationCanceledException)
+                    {
+                        artistLookup = (null, true);
+                    }
+
+                    artists.Add(artistName, artistLookup);
                 }
 
-                if (artist == null)
+                if (artistLookup.Artist is not { } artist)
                 {
-                    AddUnmatched(unmatched, purchase, "no unique exact artist match");
+                    AddUnmatched(unmatched, purchase, artistLookup.SearchFailed ? "artist metadata search failed" : "no unique exact artist match");
                     continue;
                 }
 
-                var album = FindAlbum(albumSearch ??= GetMetadataSearch<ISearchForNewAlbum>(), albumTitle, artist);
+                albumSearch ??= GetMetadataSearch<ISearchForNewAlbum>();
+                Album? album;
+                try
+                {
+                    album = FindAlbum(albumSearch, albumTitle, artist);
+                }
+                catch (SkyHookException ex) when (ex.GetBaseException() is not OperationCanceledException)
+                {
+                    AddUnmatched(unmatched, purchase, "album metadata search failed");
+                    continue;
+                }
+
                 if (album == null)
                 {
                     AddUnmatched(unmatched, purchase, "no unique exact album match");
