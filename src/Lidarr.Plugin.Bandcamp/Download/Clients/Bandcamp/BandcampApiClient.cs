@@ -34,7 +34,7 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
     /// </summary>
     public class BandcampApiClient
     {
-        private const string BandcampBaseUrl = "https://bandcamp.com";
+        internal const string BandcampBaseUrl = "https://bandcamp.com";
 
         private static readonly Regex PagedataRegex = new(
             @"var\s+pagedata\s*=\s*(\{.*?\})\s*;",
@@ -176,6 +176,24 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
         public async Task<List<BandcampCollectionItem>> GetCollectionAsync(
             string cookies, long fanId, string? olderThanToken = null)
         {
+            var response = await RequestCollectionAsync(cookies, fanId, olderThanToken);
+            var content = response.Content ?? string.Empty;
+
+            try
+            {
+                using var doc = JsonDocument.Parse(content);
+                var redownloadUrls = ParseRedownloadUrls(doc.RootElement);
+                return ParseCollectionItems(GetCollectionItems(doc.RootElement), redownloadUrls);
+            }
+            catch (Exception)
+            {
+                _logger.Debug("Bandcamp API: Failed to parse collection response");
+                return new List<BandcampCollectionItem>();
+            }
+        }
+
+        private Task<HttpResponse> RequestCollectionAsync(string cookies, long fanId, string? olderThanToken)
+        {
             var effectiveToken = string.IsNullOrWhiteSpace(olderThanToken)
                 ? CreateInitialCollectionToken()
                 : olderThanToken;
@@ -198,19 +216,7 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
 
             var request = builder.Build();
             request.SetContent(JsonSerializer.Serialize(payload));
-            var response = await _httpClient.ExecuteAsync(request);
-
-            var content = response.Content ?? string.Empty;
-
-            try
-            {
-                return ParseCollectionResponse(content);
-            }
-            catch (Exception)
-            {
-                _logger.Debug( "Bandcamp API: Failed to parse collection response");
-                return new List<BandcampCollectionItem>();
-            }
+            return _httpClient.ExecuteAsync(request);
         }
 
         public async Task<List<BandcampCollectionItem>> GetDownloadableCollectionAsync(
@@ -256,6 +262,90 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
 
             _logger.Debug("Bandcamp API: Loaded {0} downloadable collection item(s)", results.Count);
             return results;
+        }
+
+        internal async Task<List<BandcampCollectionItem>> GetPurchasedAlbumsAsync(string cookies, long fanId)
+        {
+            var albums = new Dictionary<(long Id, string? Url, string? Artist, string? Title), BandcampCollectionItem>();
+            var seenCursors = new HashSet<string>(StringComparer.Ordinal);
+            string? cursor = null;
+
+            do
+            {
+                var page = await GetCollectionPageAsync(cookies, fanId, cursor).ConfigureAwait(false);
+                foreach (var item in page.Items)
+                {
+                    if (item.ItemType != "album" && item.ItemType != "a")
+                    {
+                        continue;
+                    }
+
+                    (long Id, string? Url, string? Artist, string? Title) key = item.ItemId > 0 ? (item.ItemId, null, null, null) :
+                        !string.IsNullOrWhiteSpace(item.ItemUrl) ? (0L, item.ItemUrl, null, null) :
+                        (0L, null, item.BandName, item.Title);
+
+                    if (!albums.TryAdd(key, item) && string.IsNullOrWhiteSpace(albums[key].ReleaseDate))
+                    {
+                        albums[key].ReleaseDate = item.ReleaseDate;
+                    }
+                }
+
+                cursor = page.NextCursor;
+                if (cursor != null && !seenCursors.Add(cursor))
+                {
+                    throw new DownloadException("Bandcamp repeated a collection page cursor.");
+                }
+            }
+            while (cursor != null);
+
+            return albums.Values.ToList();
+        }
+
+        internal Task ValidateCollectionAsync(string cookies, long fanId) =>
+            GetCollectionPageAsync(cookies, fanId, null);
+
+        private async Task<(List<BandcampCollectionItem> Items, string? NextCursor)> GetCollectionPageAsync(
+            string cookies, long fanId, string? cursor)
+        {
+            var response = await RequestCollectionAsync(cookies, fanId, cursor).ConfigureAwait(false);
+            var content = response.Content ?? string.Empty;
+
+            try
+            {
+                using var doc = JsonDocument.Parse(content);
+                var root = doc.RootElement;
+                var itemsElement = root.ValueKind == JsonValueKind.Object ? GetCollectionItems(root) : default;
+                if (itemsElement.ValueKind != JsonValueKind.Array)
+                {
+                    throw new DownloadException("Bandcamp did not return a collection page.");
+                }
+
+                var items = ParseCollectionItems(itemsElement, null);
+                var moreAvailable = root.TryGetProperty("more_available", out var more) ? more.ValueKind : JsonValueKind.Undefined;
+                if (moreAvailable == JsonValueKind.False || (items.Count == 0 && moreAvailable != JsonValueKind.True))
+                {
+                    return (items, null);
+                }
+
+                var nextCursor = root.TryGetProperty("last_token", out var lastToken) && lastToken.ValueKind == JsonValueKind.String
+                    ? lastToken.GetString()
+                    : null;
+                if (string.IsNullOrWhiteSpace(nextCursor))
+                {
+                    nextCursor = items.LastOrDefault(i => !string.IsNullOrWhiteSpace(i.Token))?.Token;
+                }
+
+                if (nextCursor == null && moreAvailable == JsonValueKind.True)
+                {
+                    throw new DownloadException("Bandcamp did not return a cursor for the next collection page.");
+                }
+
+                return (items, nextCursor);
+            }
+            catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException)
+            {
+                throw new DownloadException("Bandcamp returned an invalid collection page.");
+            }
         }
 
         /// <summary>
@@ -718,19 +808,9 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
             return $"{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}:0:a::";
         }
 
-        private List<BandcampCollectionItem> ParseCollectionResponse(string content)
+        private List<BandcampCollectionItem> ParseCollectionItems(JsonElement itemsElement, Dictionary<string, string>? redownloadUrls)
         {
             var items = new List<BandcampCollectionItem>();
-
-            using var doc = JsonDocument.Parse(content);
-            var root = doc.RootElement;
-
-            var redownloadUrls = ParseRedownloadUrls(root);
-
-            // The collection API returns items in "items" or "tralbums" array
-            var itemsElement = root.TryGetProperty("items", out var itemsEl) ? itemsEl :
-                root.TryGetProperty("tralbums", out var tralbums) ? tralbums :
-                default;
 
             if (itemsElement.ValueKind == JsonValueKind.Array)
             {
@@ -812,7 +892,7 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
                         collectionItem.ReleaseDate = itemReleaseDate.GetString();
                     }
 
-                    if (!string.IsNullOrWhiteSpace(collectionItem.SaleItemType) && collectionItem.SaleItemId > 0)
+                    if (redownloadUrls != null && !string.IsNullOrWhiteSpace(collectionItem.SaleItemType) && collectionItem.SaleItemId > 0)
                     {
                         var redownloadKey = $"{collectionItem.SaleItemType}{collectionItem.SaleItemId}";
                         if (redownloadUrls.TryGetValue(redownloadKey, out var downloadPageUrl))
@@ -828,6 +908,12 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp
             _logger.Debug("Bandcamp API: Parsed {0} collection items", items.Count);
             return items;
         }
+
+        // Bandcamp returns the collection array as either "items" or "tralbums".
+        private static JsonElement GetCollectionItems(JsonElement root) =>
+            root.TryGetProperty("items", out var items) ? items :
+            root.TryGetProperty("tralbums", out var tralbums) ? tralbums :
+            default;
 
         private static Dictionary<string, string> ParseRedownloadUrls(JsonElement root)
         {
