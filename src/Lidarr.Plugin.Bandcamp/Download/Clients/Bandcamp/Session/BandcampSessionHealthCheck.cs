@@ -7,7 +7,7 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp.Session
 {
     /// <summary>
     /// Warns when an enabled Bandcamp client's last session validation found a problem,
-    /// naming the client and the cause. Clears itself once a validation succeeds.
+    /// naming the client and the cause. A rate limit drops out once its retry deadline passes.
     /// </summary>
     [CheckOn(typeof(ProviderUpdatedEvent<IDownloadClient>))]
     [CheckOn(typeof(ProviderDeletedEvent<IDownloadClient>))]

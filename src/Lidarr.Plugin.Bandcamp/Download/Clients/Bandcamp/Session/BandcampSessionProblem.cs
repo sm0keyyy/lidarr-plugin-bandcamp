@@ -66,12 +66,15 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp.Session
             "LoginFailed", "Bandcamp login failed for an unclassified reason; check Bandcamp in your browser; no replacement identity was obtained");
 
         public static BandcampSessionProblem RateLimited(System.DateTime untilUtc) => new(
-            "RateLimited", $"Bandcamp rate limited requests; wait until {untilUtc:yyyy-MM-dd HH:mm:ss} UTC before trying again; do not change credentials");
+            "RateLimited", $"Bandcamp rate limited requests; wait until {untilUtc:yyyy-MM-dd HH:mm:ss} UTC before trying again; do not change credentials", untilUtc);
 
-        private BandcampSessionProblem(string code, string description)
+        private readonly System.DateTime? _activeUntilUtc;
+
+        private BandcampSessionProblem(string code, string description, System.DateTime? activeUntilUtc = null)
         {
             Code = code;
             Description = description;
+            _activeUntilUtc = activeUntilUtc;
         }
 
         /// <summary>Gets a stable identifier for the cause.</summary>
@@ -79,6 +82,8 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp.Session
 
         /// <summary>Gets the user-facing explanation, including what to do about it.</summary>
         public string Description { get; }
+
+        internal bool IsActive(System.DateTime nowUtc) => !_activeUntilUtc.HasValue || nowUtc < _activeUntilUtc.Value;
 
         public override string ToString() => Code;
     }

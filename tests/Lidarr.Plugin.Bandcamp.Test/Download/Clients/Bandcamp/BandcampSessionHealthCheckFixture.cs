@@ -62,6 +62,22 @@ namespace Lidarr.Plugin.Bandcamp.Test.Download.Clients.Bandcamp
         }
 
         [Fact]
+        public async Task Check_ReportsRateLimitOnlyUntilItsDeadline()
+        {
+            var registry = CreateRegistry();
+            var provider = registry.Get(_definition.Id, (BandcampDownloadSettings)_definition.Settings);
+            var session = Assert.IsType<BandcampSession>(await provider.GetSessionAsync());
+            session.ReportRateLimit("3600");
+            var check = new BandcampSessionHealthCheck(CreateFactory(), registry, Mock.Of<ILocalizationService>());
+
+            _now = _now.AddMinutes(59);
+            Assert.Equal(HealthCheckResult.Warning, check.Check().Type);
+
+            _now = _now.AddMinutes(2);
+            Assert.Equal(HealthCheckResult.Ok, check.Check().Type);
+        }
+
+        [Fact]
         public async Task Monitor_RevalidatesEachSessionHourly()
         {
             var registry = CreateRegistry();
