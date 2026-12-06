@@ -12,6 +12,7 @@ using NzbDrone.Core.Configuration;
 using NzbDrone.Core.Download.Clients.Bandcamp;
 using NzbDrone.Core.Download.Clients.Bandcamp.Session;
 using NzbDrone.Core.IndexerSearch.Definitions;
+using NzbDrone.Core.Music;
 using NzbDrone.Core.Parser;
 using NzbDrone.Core.Parser.Model;
 
@@ -194,30 +195,120 @@ namespace NzbDrone.Core.Indexers.Bandcamp
             // Extract expected track counts from search criteria for release specificity
             var expectedTrackCounts = ExtractExpectedTrackCounts(searchCriteria);
 
-            var matches = collection
-                .Where(item => MatchesSearch(item, searchCriteria, expectedTrackCounts))
-                .GroupBy(GetCollectionIdentity, StringComparer.OrdinalIgnoreCase)
-                .Select(group => group
-                    .OrderByDescending(item => !string.IsNullOrWhiteSpace(item.DownloadPageUrl))
-                    .ThenByDescending(item => item.ItemId)
-                    .First())
-                .ToList();
+            // A Bandcamp album link on the searched album is authoritative: it names the exact
+            // collection item even when the Bandcamp title differs from the Lidarr album title.
+            var linkTargets = ExtractBandcampLinkTargets(searchCriteria);
+            var linkedMatches = linkTargets.Count == 0
+                ? new List<BandcampCollectionItem>()
+                : DeduplicateCollectionItems(collection.Where(item => linkTargets.ContainsKey(NormalizeBandcampAlbumUrl(item.ItemUrl) ?? string.Empty)));
+
+            if (linkedMatches.Count > 0)
+            {
+                _logger.Debug("Bandcamp indexer: {0} collection item(s) matched the searched album's Bandcamp link", linkedMatches.Count);
+
+                foreach (var item in linkedMatches)
+                {
+                    var album = linkTargets[NormalizeBandcampAlbumUrl(item.ItemUrl)!];
+                    var linkedNames = new LinkedReleaseNames(searchCriteria.Artist.Name, album.Title);
+                    var releases = await BuildReleaseInfosForCollectionItem(item, session.Cookies, null, linkedNames).ConfigureAwait(false);
+                    AddUniqueReleases(results, releases);
+                }
+
+                return results;
+            }
+
+            var matches = DeduplicateCollectionItems(collection
+                .Where(item => MatchesSearch(item, searchCriteria, expectedTrackCounts)));
 
             _logger.Debug("Bandcamp indexer: {0} unique downloadable collection item(s) matched query", matches.Count);
 
             foreach (var item in matches)
             {
                 var releases = await BuildReleaseInfosForCollectionItem(item, session.Cookies, expectedTrackCounts).ConfigureAwait(false);
-                foreach (var release in releases)
+                AddUniqueReleases(results, releases);
+            }
+
+            return results;
+        }
+
+        private static List<BandcampCollectionItem> DeduplicateCollectionItems(IEnumerable<BandcampCollectionItem> items)
+        {
+            return items
+                .GroupBy(GetCollectionIdentity, StringComparer.OrdinalIgnoreCase)
+                .Select(group => group
+                    .OrderByDescending(item => !string.IsNullOrWhiteSpace(item.DownloadPageUrl))
+                    .ThenByDescending(item => item.ItemId)
+                    .First())
+                .ToList();
+        }
+
+        private static void AddUniqueReleases(List<ReleaseInfo> results, IEnumerable<ReleaseInfo> releases)
+        {
+            foreach (var release in releases)
+            {
+                if (results.All(existing => !string.Equals(existing.Guid, release.Guid, StringComparison.OrdinalIgnoreCase)))
                 {
-                    if (results.All(existing => !string.Equals(existing.Guid, release.Guid, StringComparison.OrdinalIgnoreCase)))
+                    results.Add(release);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Maps each normalized Bandcamp album URL linked from the searched albums to that album.
+        /// </summary>
+        private static Dictionary<string, Album> ExtractBandcampLinkTargets(AlbumSearchCriteria searchCriteria)
+        {
+            var targets = new Dictionary<string, Album>(StringComparer.OrdinalIgnoreCase);
+
+            if (searchCriteria.Albums == null || searchCriteria.Artist == null)
+            {
+                return targets;
+            }
+
+            foreach (var album in searchCriteria.Albums)
+            {
+                if (album?.Links == null || album.Title.IsNullOrWhiteSpace())
+                {
+                    continue;
+                }
+
+                foreach (var link in album.Links)
+                {
+                    var key = NormalizeBandcampAlbumUrl(link?.Url);
+                    if (key != null && !targets.ContainsKey(key))
                     {
-                        results.Add(release);
+                        targets[key] = album;
                     }
                 }
             }
 
-            return results;
+            return targets;
+        }
+
+        /// <summary>
+        /// Returns a comparison key for a *.bandcamp.com/album/... URL (scheme, host case, query,
+        /// fragment and trailing slash ignored), or null when the value is not such a URL.
+        /// </summary>
+        internal static string? NormalizeBandcampAlbumUrl(string? url)
+        {
+            if (url.IsNullOrWhiteSpace() ||
+                !Uri.TryCreate(url!.Trim(), UriKind.Absolute, out var uri) ||
+                (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            {
+                return null;
+            }
+
+            var host = uri.Host.ToLowerInvariant();
+            var path = uri.AbsolutePath.TrimEnd('/');
+
+            if (!host.EndsWith(".bandcamp.com", StringComparison.Ordinal) ||
+                !path.StartsWith("/album/", StringComparison.OrdinalIgnoreCase) ||
+                path.Length <= "/album/".Length)
+            {
+                return null;
+            }
+
+            return host + path.ToLowerInvariant();
         }
 
         private async Task<List<ReleaseInfo>> FetchCollectionReleases(string artistQuery, string? albumQuery)
@@ -260,7 +351,7 @@ namespace NzbDrone.Core.Indexers.Bandcamp
             return results;
         }
 
-        private async Task<List<ReleaseInfo>> BuildReleaseInfosForCollectionItem(BandcampCollectionItem item, string cookies, HashSet<int>? expectedTrackCounts = null)
+        private async Task<List<ReleaseInfo>> BuildReleaseInfosForCollectionItem(BandcampCollectionItem item, string cookies, HashSet<int>? expectedTrackCounts = null, LinkedReleaseNames? linkedNames = null)
         {
             var releases = new List<ReleaseInfo>();
 
@@ -301,18 +392,22 @@ namespace NzbDrone.Core.Indexers.Bandcamp
                     continue;
                 }
 
-                releases.Add(ToReleaseInfo(item, format.Key, size, albumDurationSeconds, expectedTrackCounts));
+                releases.Add(ToReleaseInfo(item, format.Key, size, albumDurationSeconds, expectedTrackCounts, linkedNames));
             }
 
             return releases;
         }
 
-        private ReleaseInfo ToReleaseInfo(BandcampCollectionItem item, string formatKey, long size, double? albumDurationSeconds, HashSet<int>? expectedTrackCounts = null)
+        private ReleaseInfo ToReleaseInfo(BandcampCollectionItem item, string formatKey, long size, double? albumDurationSeconds, HashSet<int>? expectedTrackCounts = null, LinkedReleaseNames? linkedNames = null)
         {
-            var artistName = item.BandName ?? "Unknown Artist";
-            var albumTitle = item.Title ?? "Unknown Album";
+            // A link match names the release for the searched Lidarr album so Lidarr's
+            // search-criteria parser accepts it; otherwise the Bandcamp item names it.
+            var artistName = linkedNames?.Artist ?? item.BandName ?? "Unknown Artist";
+            var albumTitle = linkedNames?.Album ?? item.Title ?? "Unknown Album";
             var formatLabel = FormatLabel(formatKey, size, albumDurationSeconds);
-            var title = BuildReleaseTitle(artistName, albumTitle, formatLabel, item.TrackCount, expectedTrackCounts);
+            var title = linkedNames != null
+                ? AssembleReleaseTitle(NormalizeReleaseComponent(artistName), CollapseWhitespace(albumTitle), formatLabel, item.TrackCount)
+                : BuildReleaseTitle(artistName, albumTitle, formatLabel, item.TrackCount, expectedTrackCounts);
             var publishDate = ParsePublishDate(item.ReleaseDate);
             var downloadUrl = AddFormatFragment(item.DownloadPageUrl!, formatKey);
 
@@ -321,7 +416,7 @@ namespace NzbDrone.Core.Indexers.Bandcamp
                 Guid = $"bandcamp-{item.ItemUrl}-{formatKey}",
                 Title = title,
                 Artist = NormalizeReleaseComponent(artistName),
-                Album = NormalizeAlbumTitle(artistName, albumTitle),
+                Album = linkedNames != null ? CollapseWhitespace(albumTitle) : NormalizeAlbumTitle(artistName, albumTitle),
                 PublishDate = publishDate,
                 InfoUrl = item.ItemUrl!,
                 DownloadUrl = downloadUrl,
@@ -461,6 +556,12 @@ namespace NzbDrone.Core.Indexers.Bandcamp
         {
             var normalizedArtist = NormalizeReleaseComponent(artistName);
             var normalizedAlbum = NormalizeAlbumTitle(normalizedArtist, albumTitle);
+
+            return AssembleReleaseTitle(normalizedArtist, normalizedAlbum, formatLabel, trackCount);
+        }
+
+        private static string AssembleReleaseTitle(string normalizedArtist, string normalizedAlbum, string formatLabel, int trackCount)
+        {
             var baseTitle = $"{normalizedArtist} - {normalizedAlbum}";
 
             // Append track count for observability when we have it
@@ -473,6 +574,11 @@ namespace NzbDrone.Core.Indexers.Bandcamp
             // This ensures releases match WEB custom format requirements in quality profiles
             return $"{baseTitle} [WEB] [{formatLabel}]";
         }
+
+        // The Lidarr album title is used as-is so the search-criteria parser finds it in the release title.
+        private static string CollapseWhitespace(string value) => Regex.Replace(value.Trim(), @"\s+", " ");
+
+        private sealed record LinkedReleaseNames(string Artist, string Album);
 
         internal static string NormalizeAlbumTitle(string? artistName, string? albumTitle)
         {

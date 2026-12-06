@@ -409,6 +409,172 @@ namespace Lidarr.Plugin.Bandcamp.Test.Indexers.Bandcamp
             }
         }
 
+        private sealed record CollectionFixtureItem(long Id, string ItemUrl, string Title, string Band, int NumTracks = 10);
+
+        // Mocks a Bandcamp collection where every item has a mp3-v0 + flac download on its own download page.
+        private void SetupCollection(params CollectionFixtureItem[] items)
+        {
+            var redownloads = string.Join(",", items.Select(i => $@"""a{i.Id}"": ""https://bandcamp.com/download?type=album&id={i.Id}"""));
+            var collectionItems = string.Join(",", items.Select(i => $@"{{
+                ""item_id"": {i.Id}, ""item_type"": ""album"", ""sale_item_type"": ""a"", ""sale_item_id"": {i.Id},
+                ""token"": ""tok-{i.Id}"", ""item_url"": ""{i.ItemUrl}"", ""item_title"": ""{i.Title}"",
+                ""band_name"": ""{i.Band}"", ""num_tracks"": {i.NumTracks}, ""release_date"": null }}"));
+            var collectionJson = $@"{{ ""redownload_urls"": {{ {redownloads} }}, ""items"": [ {collectionItems} ] }}";
+
+            _httpClientMock
+                .Setup(c => c.ExecuteAsync(It.IsAny<HttpRequest>()))
+                .ReturnsAsync((HttpRequest request) =>
+                {
+                    var url = request.Url.FullUri;
+                    if (url == "https://bandcamp.com")
+                    {
+                        return CreateStringResponse(
+                            @"<html><body><div id=""HomepageApp"" data-blob=""{&quot;pageContext&quot;:{&quot;identity&quot;:{&quot;fanId&quot;:12345678,&quot;isLoggedIn&quot;:true}}}""></div></body></html>",
+                            request);
+                    }
+
+                    if (url == "https://bandcamp.com/api/fancollection/1/collection_items")
+                    {
+                        return CreateStringResponse(collectionJson, request);
+                    }
+
+                    var item = items.FirstOrDefault(i => url == $"https://bandcamp.com/download?type=album&id={i.Id}");
+                    if (item != null)
+                    {
+                        return CreateStringResponse(
+                            $@"<html><body><div id=""pagedata"" data-blob=""{{&quot;digital_items&quot;:[{{&quot;item_id&quot;:{item.Id},&quot;item_type&quot;:&quot;album&quot;,&quot;title&quot;:&quot;{item.Title}&quot;,&quot;downloads&quot;:{{&quot;mp3-v0&quot;:{{&quot;url&quot;:&quot;https://bandcamp.com/statdownload/album/{item.Id}?sig=v0&quot;,&quot;size_mb&quot;:&quot;41.2MB&quot;}},&quot;flac&quot;:{{&quot;url&quot;:&quot;https://bandcamp.com/statdownload/album/{item.Id}?sig=flac&quot;,&quot;size_mb&quot;:&quot;1.2GB&quot;}}}}}}]}}""></div></body></html>",
+                            request);
+                    }
+
+                    return CreateStringResponse(@"<html><body><script data-tralbum=""{&quot;trackinfo&quot;:[{&quot;duration&quot;:200.0}]}""></script></body></html>", request);
+                });
+        }
+
+        private static AlbumSearchCriteria LinkedCriteria(string albumTitle, params string[] links)
+        {
+            var artist = new Artist { Name = "STS9" };
+            var album = new Album
+            {
+                Title = albumTitle,
+                Links = links.Select(l => new Links { Url = l, Name = "bandcamp" }).ToList()
+            };
+
+            return new AlbumSearchCriteria { Artist = artist, AlbumTitle = albumTitle, Albums = new List<Album> { album } };
+        }
+
+        private const string StudioUrl = "https://sts9.bandcamp.com/album/wave-spell";
+        private const string LiveUrl = "https://sts9.bandcamp.com/album/20190815-wave-spell-live-1-belden-town-ca";
+        private const string VisionsUrl = "https://sts9.bandcamp.com/album/20191227-2020-visions-tabernacle-atlanta-ga";
+
+        [Fact]
+        public async Task Fetch_AlbumSearch_LinkedAlbum_ReturnsLinkedItemReleasesTitledForLidarrAlbum()
+        {
+            SetupCollection(
+                new CollectionFixtureItem(100, StudioUrl, "Wave Spell", "STS9"),
+                new CollectionFixtureItem(200, LiveUrl, "Wave Spell Live 1: Belden Town, CA", "STS9", 14));
+
+            const string lidarrTitle = "2019.08.15 :: Wave Spell Live 1 :: Belden Town, CA";
+            var criteria = LinkedCriteria(lidarrTitle, "https://STS9.bandcamp.com/album/20190815-wave-spell-live-1-belden-town-ca/");
+
+            var results = await _subject.Fetch(criteria);
+
+            Assert.Equal(2, results.Count);
+            Assert.All(results, r => Assert.Equal(LiveUrl, r.InfoUrl));
+            Assert.All(results, r => Assert.StartsWith($"STS9 - {lidarrTitle} ", r.Title));
+            Assert.All(results, r => Assert.Equal(lidarrTitle, r.Album));
+            Assert.All(results, r => Assert.Equal("STS9", r.Artist));
+
+            var flac = Assert.Single(results.Where(r => r.Codec == "FLAC"));
+            Assert.Contains("[FLAC]", flac.Title);
+            Assert.Contains("#format=flac", flac.DownloadUrl);
+            Assert.Single(results.Where(r => r.Codec == "MP3"));
+
+            // Lidarr's search-criteria parser must accept the release for the searched album.
+            var parsed = Parser.ParseAlbumTitleWithSearchCriteria(flac.Title, criteria.Artist, criteria.Albums);
+            Assert.NotNull(parsed);
+            Assert.Equal("STS9", parsed!.ArtistName);
+            // The parser turns the date's dots into spaces, as it does for the live STS9 grabs that import.
+            Assert.Equal(lidarrTitle.Replace('.', ' '), parsed.AlbumTitle);
+        }
+
+        [Fact]
+        public async Task Fetch_AlbumSearch_LinkedAlbumWithNoTitleOverlap_ReturnsItsReleases()
+        {
+            SetupCollection(
+                new CollectionFixtureItem(100, StudioUrl, "Wave Spell", "STS9"),
+                new CollectionFixtureItem(300, VisionsUrl, "Tabernacle Night 1", "STS9", 20));
+
+            const string lidarrTitle = "2019.12.27 :: 2020 Visions :: Tabernacle, Atlanta, GA";
+            var criteria = LinkedCriteria(lidarrTitle, VisionsUrl);
+
+            var results = await _subject.Fetch(criteria);
+
+            Assert.Equal(2, results.Count);
+            Assert.All(results, r => Assert.Equal(VisionsUrl, r.InfoUrl));
+            Assert.All(results, r => Assert.StartsWith($"STS9 - {lidarrTitle} ", r.Title));
+            Assert.Contains(results, r => r.Codec == "FLAC");
+        }
+
+        [Fact]
+        public async Task Fetch_AlbumSearch_LinkedAlbum_NeverEmitsReleaseForADifferentAlbum()
+        {
+            SetupCollection(
+                new CollectionFixtureItem(100, StudioUrl, "Wave Spell", "STS9"),
+                new CollectionFixtureItem(200, LiveUrl, "Wave Spell Live 1: Belden Town, CA", "STS9"),
+                new CollectionFixtureItem(300, VisionsUrl, "Tabernacle Night 1", "STS9"));
+
+            var criteria = LinkedCriteria("2019.12.27 :: 2020 Visions :: Tabernacle, Atlanta, GA", VisionsUrl);
+
+            var results = await _subject.Fetch(criteria);
+
+            Assert.NotEmpty(results);
+            Assert.All(results, r => Assert.Equal(VisionsUrl, r.InfoUrl));
+        }
+
+        [Fact]
+        public async Task Fetch_AlbumSearch_LinkedAlbumNotInCollection_FallsBackToTitleMatching()
+        {
+            SetupCollection(new CollectionFixtureItem(100, StudioUrl, "Wave Spell", "STS9"));
+
+            var criteria = LinkedCriteria("Wave Spell", LiveUrl);
+
+            var results = await _subject.Fetch(criteria);
+
+            Assert.Equal(2, results.Count);
+            Assert.All(results, r => Assert.Equal(StudioUrl, r.InfoUrl));
+            Assert.All(results, r => Assert.StartsWith("STS9 - Wave Spell [10 tracks] [WEB]", r.Title));
+        }
+
+        [Fact]
+        public async Task Fetch_AlbumSearch_NonBandcampLink_IsIgnoredAndTitleMatchingApplies()
+        {
+            SetupCollection(
+                new CollectionFixtureItem(100, StudioUrl, "Wave Spell", "STS9"),
+                new CollectionFixtureItem(200, LiveUrl, "Wave Spell Live 1: Belden Town, CA", "STS9"));
+
+            var criteria = LinkedCriteria("Wave Spell", "https://musicbrainz.org/release-group/abc", "https://sts9.bandcamp.com/track/wave-spell");
+
+            var results = await _subject.Fetch(criteria);
+
+            Assert.Equal(4, results.Count);
+            Assert.Contains(results, r => r.InfoUrl == StudioUrl);
+            Assert.Contains(results, r => r.InfoUrl == LiveUrl);
+        }
+
+        [Theory]
+        [InlineData("https://sts9.bandcamp.com/album/wave-spell", "sts9.bandcamp.com/album/wave-spell")]
+        [InlineData("HTTP://STS9.Bandcamp.com/album/wave-spell/", "sts9.bandcamp.com/album/wave-spell")]
+        [InlineData("https://sts9.bandcamp.com/album/wave-spell?from=embed#x", "sts9.bandcamp.com/album/wave-spell")]
+        [InlineData("https://sts9.bandcamp.com/track/wave-spell", null)]
+        [InlineData("https://sts9.bandcamp.com/album/", null)]
+        [InlineData("https://example.com/album/wave-spell", null)]
+        [InlineData("not a url", null)]
+        [InlineData(null, null)]
+        public void NormalizeBandcampAlbumUrl_ComparesSchemeHostCaseAndTrailingSlashInsensitively(string? url, string? expected)
+        {
+            Assert.Equal(expected, BandcampIndexer.NormalizeBandcampAlbumUrl(url));
+        }
+
         private static HttpResponse CreateStringResponse(string content, HttpRequest request, HttpStatusCode statusCode = HttpStatusCode.OK)
         {
             return new HttpResponse(request, new HttpHeader(), content, statusCode);
