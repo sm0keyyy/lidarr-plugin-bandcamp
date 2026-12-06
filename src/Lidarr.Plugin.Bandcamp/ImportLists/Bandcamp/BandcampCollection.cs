@@ -25,13 +25,11 @@ namespace NzbDrone.Core.ImportLists.Bandcamp
 
         private readonly BandcampApiClient _apiClient;
         private readonly IBandcampSessionProviderRegistry _sessions;
-        private readonly ISearchForNewArtist _artistSearch;
-        private readonly ISearchForNewAlbum _albumSearch;
+        private readonly IServiceProvider _services;
 
         public BandcampCollection(BandcampApiClient apiClient,
                                   IBandcampSessionProviderRegistry sessions,
-                                  ISearchForNewArtist artistSearch,
-                                  ISearchForNewAlbum albumSearch,
+                                  IServiceProvider services,
                                   IImportListStatusService importListStatusService,
                                   IConfigService configService,
                                   IParsingService parsingService,
@@ -40,8 +38,7 @@ namespace NzbDrone.Core.ImportLists.Bandcamp
         {
             _apiClient = apiClient;
             _sessions = sessions;
-            _artistSearch = artistSearch;
-            _albumSearch = albumSearch;
+            _services = services;
         }
 
         public override string Name => "Bandcamp Collection";
@@ -77,6 +74,11 @@ namespace NzbDrone.Core.ImportLists.Bandcamp
             var items = new List<ImportListItemInfo>();
             var unmatched = new List<string>();
 
+            // Lidarr's metadata search depends on the factory that constructs this list.
+            // Resolve it only when a fetch needs to match a purchase.
+            ISearchForNewArtist? artistSearch = null;
+            ISearchForNewAlbum? albumSearch = null;
+
             foreach (var purchase in purchases)
             {
                 var artistName = purchase.BandName?.Trim();
@@ -89,7 +91,7 @@ namespace NzbDrone.Core.ImportLists.Bandcamp
 
                 if (!artists.TryGetValue(artistName, out var artist))
                 {
-                    artist = FindArtist(artistName);
+                    artist = FindArtist(artistSearch ??= GetMetadataSearch<ISearchForNewArtist>(), artistName);
                     artists.Add(artistName, artist);
                 }
 
@@ -99,7 +101,7 @@ namespace NzbDrone.Core.ImportLists.Bandcamp
                     continue;
                 }
 
-                var album = FindAlbum(albumTitle, artist);
+                var album = FindAlbum(albumSearch ??= GetMetadataSearch<ISearchForNewAlbum>(), albumTitle, artist);
                 if (album == null)
                 {
                     AddUnmatched(unmatched, purchase, "no unique exact album match");
@@ -184,7 +186,11 @@ namespace NzbDrone.Core.ImportLists.Bandcamp
             return fanId is long id ? new BandcampSession(cookies, id) : throw new DownloadException("Could not verify Bandcamp identity cookie.");
         }
 
-        private ArtistMetadata? FindArtist(string name)
+        private T GetMetadataSearch<T>() where T : class =>
+            _services.GetService(typeof(T)) as T ??
+            throw new InvalidOperationException($"Lidarr did not register {typeof(T).Name}.");
+
+        private static ArtistMetadata? FindArtist(ISearchForNewArtist artistSearch, string name)
         {
             var normalizedName = NormalizeArtist(name);
             if (normalizedName.Length == 0)
@@ -193,7 +199,7 @@ namespace NzbDrone.Core.ImportLists.Bandcamp
             }
 
             ArtistMetadata? match = null;
-            foreach (var candidate in _artistSearch.SearchForNewArtist(name))
+            foreach (var candidate in artistSearch.SearchForNewArtist(name))
             {
                 var metadata = candidate.Metadata?.Value;
                 if (metadata == null || string.IsNullOrWhiteSpace(metadata.ForeignArtistId) ||
@@ -213,10 +219,10 @@ namespace NzbDrone.Core.ImportLists.Bandcamp
             return match;
         }
 
-        private Album? FindAlbum(string title, ArtistMetadata artist)
+        private static Album? FindAlbum(ISearchForNewAlbum albumSearch, string title, ArtistMetadata artist)
         {
             Album? match = null;
-            foreach (var candidate in _albumSearch.SearchForNewAlbum(title, artist.Name))
+            foreach (var candidate in albumSearch.SearchForNewAlbum(title, artist.Name))
             {
                 if (string.IsNullOrWhiteSpace(candidate.ForeignAlbumId) ||
                     !string.Equals(title, candidate.Title?.Trim(), StringComparison.OrdinalIgnoreCase) ||

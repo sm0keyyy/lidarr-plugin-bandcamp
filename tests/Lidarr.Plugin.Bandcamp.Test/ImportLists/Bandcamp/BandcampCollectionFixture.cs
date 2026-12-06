@@ -6,10 +6,13 @@ using System.Net.Http;
 using System.Reflection;
 using System.Text.Json;
 using System.Threading;
+using DryIoc;
 using Moq;
 using NLog;
 using NLog.Config;
 using NLog.Targets;
+using NzbDrone.Common.Cache;
+using NzbDrone.Common.Composition.Extensions;
 using NzbDrone.Common.Http;
 using NzbDrone.Core.Annotations;
 using NzbDrone.Core.Configuration;
@@ -21,8 +24,11 @@ using NzbDrone.Core.ImportLists.Bandcamp;
 using NzbDrone.Core.Indexers.Bandcamp;
 using NzbDrone.Core.Messaging.Events;
 using NzbDrone.Core.MetadataSource;
+using NzbDrone.Core.MetadataSource.SkyHook;
 using NzbDrone.Core.Music;
 using NzbDrone.Core.Parser;
+using NzbDrone.Core.Profiles.Metadata;
+using NzbDrone.Core.RootFolders;
 using Xunit;
 
 namespace Lidarr.Plugin.Bandcamp.Test.ImportLists.Bandcamp
@@ -50,12 +56,55 @@ namespace Lidarr.Plugin.Bandcamp.Test.ImportLists.Bandcamp
             _logs.Configuration = logging;
             var logger = _logs.GetLogger(nameof(BandcampCollection));
             var apiClient = new BandcampApiClient(new BandcampHttpClient(_http.Object, logger), logger);
-            _list = new BandcampCollection(apiClient, _sessions.Object, _artists.Object, _albums.Object,
+            var services = new Mock<IServiceProvider>(MockBehavior.Strict);
+            services.Setup(x => x.GetService(typeof(ISearchForNewArtist))).Returns(_artists.Object);
+            services.Setup(x => x.GetService(typeof(ISearchForNewAlbum))).Returns(_albums.Object);
+            _list = new BandcampCollection(apiClient, _sessions.Object, services.Object,
                 Mock.Of<IImportListStatusService>(), Mock.Of<IConfigService>(), Mock.Of<IParsingService>(), logger);
             _definition = Assert.IsType<ImportListDefinition>(Assert.Single(_list.DefaultDefinitions));
             _definition.Id = 7;
             _definition.Name = "Purchases";
             _list.Definition = _definition;
+        }
+
+        [Fact]
+        public void LidarrContainerResolvesImportListFactoryWithBandcampCollection()
+        {
+            using var container = new Container(rules => rules.WithNzbDroneRules())
+                .AutoAddServices([typeof(BandcampCollection).Assembly]);
+
+            // Keep the real core dependency chain; supply only its unrelated infrastructure.
+            container.Register<IImportListFactory, ImportListFactory>(Reuse.Singleton);
+            container.Register<IMetadataProfileService, MetadataProfileService>(Reuse.Singleton);
+            container.Register<ISearchForNewArtist, SkyHookProxy>(Reuse.Singleton);
+            container.Register<ISearchForNewAlbum, SkyHookProxy>(Reuse.Singleton);
+
+            var services = new Mock<IServiceProvider>(MockBehavior.Strict);
+            services.Setup(x => x.GetService(It.IsAny<Type>())).Returns((Type serviceType) => container.Resolve(serviceType));
+            container.RegisterInstance(services.Object, IfAlreadyRegistered.Replace);
+            var logger = _logs.GetLogger(nameof(BandcampCollection));
+            container.RegisterInstance(logger, IfAlreadyRegistered.Replace);
+            container.RegisterInstance(new BandcampApiClient(new BandcampHttpClient(_http.Object, logger), logger), IfAlreadyRegistered.Replace);
+            container.RegisterInstance(_sessions.Object, IfAlreadyRegistered.Replace);
+            container.RegisterInstance(Mock.Of<IImportListStatusService>(), IfAlreadyRegistered.Replace);
+            container.RegisterInstance(Mock.Of<IImportListRepository>(), IfAlreadyRegistered.Replace);
+            container.RegisterInstance(Mock.Of<IConfigService>(), IfAlreadyRegistered.Replace);
+            container.RegisterInstance(Mock.Of<IParsingService>(), IfAlreadyRegistered.Replace);
+            container.RegisterInstance(Mock.Of<IEventAggregator>(), IfAlreadyRegistered.Replace);
+            container.RegisterInstance(_http.Object, IfAlreadyRegistered.Replace);
+            container.RegisterInstance(Mock.Of<IMetadataRequestBuilder>(), IfAlreadyRegistered.Replace);
+            container.RegisterInstance(Mock.Of<IArtistService>(), IfAlreadyRegistered.Replace);
+            container.RegisterInstance(Mock.Of<IAlbumService>(), IfAlreadyRegistered.Replace);
+            container.RegisterInstance(Mock.Of<ICacheManager>(), IfAlreadyRegistered.Replace);
+            container.RegisterInstance(Mock.Of<IMetadataProfileRepository>(), IfAlreadyRegistered.Replace);
+            container.RegisterInstance(Mock.Of<IRootFolderService>(), IfAlreadyRegistered.Replace);
+
+            var factory = container.Resolve<IImportListFactory>();
+            var definition = Assert.Single(factory.GetDefaultDefinitions());
+            Assert.Equal("Bandcamp Collection", definition.ImplementationName);
+            Assert.IsType<BandcampCollection>(factory.GetInstance(definition));
+            Assert.IsType<SkyHookProxy>(container.Resolve<ISearchForNewArtist>());
+            Assert.IsType<SkyHookProxy>(container.Resolve<ISearchForNewAlbum>());
         }
 
         [Fact]
