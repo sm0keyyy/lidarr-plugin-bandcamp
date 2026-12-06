@@ -62,7 +62,9 @@ namespace NzbDrone.Core.Download.Clients.Bandcamp.Session
             get
             {
                 var state = _state;
-                return new BandcampSessionState(state.Status, state.CheckedAtUtc, state.Problem,
+                // A rate limit stops being a problem once its retry deadline passes, even before the next request.
+                var problem = state.Problem?.IsActive(Clock()) == false ? null : state.Problem;
+                return new BandcampSessionState(state.Status, state.CheckedAtUtc, problem,
                     state.LastSuccessfulValidationUtc, EffectiveAuthMode());
             }
         }

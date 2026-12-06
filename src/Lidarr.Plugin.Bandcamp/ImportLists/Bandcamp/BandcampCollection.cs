@@ -20,7 +20,7 @@ namespace NzbDrone.Core.ImportLists.Bandcamp
     public class BandcampCollection : ImportListBase<BandcampCollectionSettings>
     {
         private static readonly Regex ArtistPunctuation = new(@"[^\p{L}\p{M}\p{N}\s]+", RegexOptions.Compiled);
-        private static readonly Regex ArtistWhitespace = new(@"\s+", RegexOptions.Compiled);
+        private static readonly Regex NameWhitespace = new(@"\s+", RegexOptions.Compiled);
 
         private const string MonitoringRequired = "Set Monitor to Specific Album and Monitor New Albums to None for Bandcamp Collection.";
 
@@ -71,6 +71,8 @@ namespace NzbDrone.Core.ImportLists.Bandcamp
 
             var purchases = FetchPurchasesAsync().GetAwaiter().GetResult();
             var artists = new Dictionary<string, (ArtistMetadata? Artist, bool SearchFailed)>(StringComparer.OrdinalIgnoreCase);
+            var artistAlbums = new Dictionary<string, Dictionary<string, Album?>?>(StringComparer.OrdinalIgnoreCase);
+            var metadataProfileId = ((ImportListDefinition)Definition).MetadataProfileId;
             var importedAlbums = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var items = new List<ImportListItemInfo>();
             var unmatched = new List<string>();
@@ -79,6 +81,7 @@ namespace NzbDrone.Core.ImportLists.Bandcamp
             // Resolve it only when a fetch needs to match a purchase.
             ISearchForNewArtist? artistSearch = null;
             ISearchForNewAlbum? albumSearch = null;
+            IProvideArtistInfo? artistInfo = null;
 
             foreach (var purchase in purchases)
             {
@@ -92,7 +95,7 @@ namespace NzbDrone.Core.ImportLists.Bandcamp
 
                 if (!artists.TryGetValue(artistName, out var artistLookup))
                 {
-                    artistSearch ??= GetMetadataSearch<ISearchForNewArtist>();
+                    artistSearch ??= GetMetadataService<ISearchForNewArtist>();
                     try
                     {
                         artistLookup = (FindArtist(artistSearch, artistName), false);
@@ -111,16 +114,29 @@ namespace NzbDrone.Core.ImportLists.Bandcamp
                     continue;
                 }
 
-                albumSearch ??= GetMetadataSearch<ISearchForNewAlbum>();
+                var normalizedTitle = NormalizeAlbumTitle(albumTitle);
+                albumSearch ??= GetMetadataService<ISearchForNewAlbum>();
                 Album? album;
                 try
                 {
-                    album = FindAlbum(albumSearch, albumTitle, artist);
+                    album = FindAlbum(albumSearch, albumTitle, normalizedTitle, artist);
                 }
                 catch (SkyHookException ex) when (ex.GetBaseException() is not OperationCanceledException)
                 {
                     AddUnmatched(unmatched, purchase, "album metadata search failed");
                     continue;
+                }
+
+                if (album == null)
+                {
+                    if (!artistAlbums.TryGetValue(artist.ForeignArtistId, out var titles))
+                    {
+                        artistInfo ??= GetMetadataService<IProvideArtistInfo>();
+                        titles = LoadArtistAlbumTitles(artistInfo, artist.ForeignArtistId, metadataProfileId);
+                        artistAlbums.Add(artist.ForeignArtistId, titles);
+                    }
+
+                    titles?.TryGetValue(normalizedTitle, out album);
                 }
 
                 if (album == null)
@@ -207,7 +223,7 @@ namespace NzbDrone.Core.ImportLists.Bandcamp
             return fanId is long id ? new BandcampSession(cookies, id) : throw new DownloadException("Could not verify Bandcamp identity cookie.");
         }
 
-        private T GetMetadataSearch<T>() where T : class =>
+        private T GetMetadataService<T>() where T : class =>
             _services.GetService(typeof(T)) as T ??
             throw new InvalidOperationException($"Lidarr did not register {typeof(T).Name}.");
 
@@ -240,14 +256,14 @@ namespace NzbDrone.Core.ImportLists.Bandcamp
             return match;
         }
 
-        private static Album? FindAlbum(ISearchForNewAlbum albumSearch, string title, ArtistMetadata artist)
+        private static Album? FindAlbum(ISearchForNewAlbum albumSearch, string title, string normalizedTitle, ArtistMetadata artist)
         {
             Album? match = null;
             foreach (var candidate in albumSearch.SearchForNewAlbum(title, artist.Name))
             {
                 if (string.IsNullOrWhiteSpace(candidate.ForeignAlbumId) ||
-                    !string.Equals(title, candidate.Title?.Trim(), StringComparison.OrdinalIgnoreCase) ||
-                    !string.Equals(artist.ForeignArtistId, candidate.ArtistMetadata?.Value?.ForeignArtistId, StringComparison.OrdinalIgnoreCase))
+                    !string.Equals(artist.ForeignArtistId, candidate.ArtistMetadata?.Value?.ForeignArtistId, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(normalizedTitle, NormalizeAlbumTitle(candidate.Title), StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -263,6 +279,47 @@ namespace NzbDrone.Core.ImportLists.Bandcamp
             return match;
         }
 
+        private static Dictionary<string, Album?>? LoadArtistAlbumTitles(IProvideArtistInfo artistInfo, string artistId, int metadataProfileId)
+        {
+            Artist artist;
+            try
+            {
+                artist = artistInfo.GetArtistInfo(artistId, metadataProfileId);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException && ex.GetBaseException() is not OperationCanceledException)
+            {
+                // The caller caches the failure and reports each affected purchase as unmatched.
+                return null;
+            }
+
+            if (!string.Equals(artist?.Metadata?.Value?.ForeignArtistId, artistId, StringComparison.OrdinalIgnoreCase) ||
+                artist?.Albums?.Value is not { } albums)
+            {
+                return null;
+            }
+
+            var titles = new Dictionary<string, Album?>(StringComparer.OrdinalIgnoreCase);
+            foreach (var album in albums)
+            {
+                var title = NormalizeAlbumTitle(album.Title);
+                if (title.Length == 0 || string.IsNullOrWhiteSpace(album.ForeignAlbumId))
+                {
+                    continue;
+                }
+
+                if (!titles.TryAdd(title, album) &&
+                    !string.Equals(titles[title]?.ForeignAlbumId, album.ForeignAlbumId, StringComparison.OrdinalIgnoreCase))
+                {
+                    titles[title] = null;
+                }
+            }
+
+            return titles;
+        }
+
+        private static string NormalizeAlbumTitle(string? title) =>
+            string.IsNullOrWhiteSpace(title) ? string.Empty : NameWhitespace.Replace(title.Trim().Normalize(), " ");
+
         private static string NormalizeArtist(string? name)
         {
             if (string.IsNullOrWhiteSpace(name))
@@ -270,7 +327,7 @@ namespace NzbDrone.Core.ImportLists.Bandcamp
                 return string.Empty;
             }
 
-            var normalized = ArtistWhitespace.Replace(ArtistPunctuation.Replace(name.Replace("&", " and "), string.Empty), " ").Trim();
+            var normalized = NameWhitespace.Replace(ArtistPunctuation.Replace(name.Replace("&", " and "), string.Empty), " ").Trim();
             return normalized.StartsWith("the ", StringComparison.OrdinalIgnoreCase) ? normalized[4..] : normalized;
         }
 

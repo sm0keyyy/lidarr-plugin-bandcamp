@@ -43,6 +43,7 @@ namespace Lidarr.Plugin.Bandcamp.Test.ImportLists.Bandcamp
         private readonly Mock<IHttpClient> _http = new(MockBehavior.Strict);
         private readonly Mock<ISearchForNewArtist> _artists = new(MockBehavior.Strict);
         private readonly Mock<ISearchForNewAlbum> _albums = new(MockBehavior.Strict);
+        private readonly Mock<IProvideArtistInfo> _artistInfo = new(MockBehavior.Strict);
         private readonly Mock<IBandcampSessionProviderRegistry> _sessions = new(MockBehavior.Strict);
         private readonly LogFactory _logs = new();
         private readonly MemoryTarget _info = new() { Layout = "${message}" };
@@ -59,6 +60,7 @@ namespace Lidarr.Plugin.Bandcamp.Test.ImportLists.Bandcamp
             var services = new Mock<IServiceProvider>(MockBehavior.Strict);
             services.Setup(x => x.GetService(typeof(ISearchForNewArtist))).Returns(_artists.Object);
             services.Setup(x => x.GetService(typeof(ISearchForNewAlbum))).Returns(_albums.Object);
+            services.Setup(x => x.GetService(typeof(IProvideArtistInfo))).Returns(_artistInfo.Object);
             _list = new BandcampCollection(apiClient, _sessions.Object, services.Object,
                 Mock.Of<IImportListStatusService>(), Mock.Of<IConfigService>(), Mock.Of<IParsingService>(), logger);
             _definition = Assert.IsType<ImportListDefinition>(Assert.Single(_list.DefaultDefinitions));
@@ -78,6 +80,7 @@ namespace Lidarr.Plugin.Bandcamp.Test.ImportLists.Bandcamp
             container.Register<IMetadataProfileService, MetadataProfileService>(Reuse.Singleton);
             container.Register<ISearchForNewArtist, SkyHookProxy>(Reuse.Singleton);
             container.Register<ISearchForNewAlbum, SkyHookProxy>(Reuse.Singleton);
+            container.Register<IProvideArtistInfo, SkyHookProxy>(Reuse.Singleton);
 
             var services = new Mock<IServiceProvider>(MockBehavior.Strict);
             services.Setup(x => x.GetService(It.IsAny<Type>())).Returns((Type serviceType) => container.Resolve(serviceType));
@@ -105,6 +108,7 @@ namespace Lidarr.Plugin.Bandcamp.Test.ImportLists.Bandcamp
             Assert.IsType<BandcampCollection>(factory.GetInstance(definition));
             Assert.IsType<SkyHookProxy>(container.Resolve<ISearchForNewArtist>());
             Assert.IsType<SkyHookProxy>(container.Resolve<ISearchForNewAlbum>());
+            Assert.IsType<SkyHookProxy>(container.Resolve<IProvideArtistInfo>());
         }
 
         [Fact]
@@ -252,6 +256,8 @@ namespace Lidarr.Plugin.Bandcamp.Test.ImportLists.Bandcamp
                 Album("Second Light", AlbumId, ArtistId),
                 Album("First Light", OtherAlbumId, OtherArtistId)
             ]);
+            _artistInfo.Setup(x => x.GetArtistInfo(ArtistId, 0))
+                .Returns(ArtistCatalog("Harbor Lights", ArtistId, new Album { Title = "Second Light", ForeignAlbumId = AlbumId }));
 
             Assert.Empty(_list.Fetch());
 
@@ -260,6 +266,78 @@ namespace Lidarr.Plugin.Bandcamp.Test.ImportLists.Bandcamp
             Assert.Contains("album match", report);
             Assert.Contains("Distant Signal / Static", report);
             Assert.Contains("artist match", report);
+        }
+
+        [Fact]
+        public void FetchFindsWobbleGameInMatchedArtistsCatalogAndCachesIt()
+        {
+            _definition.MetadataProfileId = 5;
+            UseLocalCookie();
+            ServeCollection("""
+                {"items":[
+                  {"item_id":10,"item_type":"album","band_name":"Ganja White Night","item_title":"Wobble Game"},
+                  {"item_id":20,"item_type":"album","band_name":"Ganja White Night","item_title":"Another Purchase"}
+                ]}
+                """);
+            _artists.Setup(x => x.SearchForNewArtist("Ganja White Night")).Returns([Artist("Ganja White Night", ArtistId)]);
+            _albums.Setup(x => x.SearchForNewAlbum("Wobble Game", "Ganja White Night")).Returns([]);
+            _albums.Setup(x => x.SearchForNewAlbum("Another Purchase", "Ganja White Night")).Returns([]);
+            _artistInfo.Setup(x => x.GetArtistInfo(ArtistId, 5)).Returns(ArtistCatalog("Ganja White Night", ArtistId,
+                new Album { Title = "Wobble Game", ForeignAlbumId = AlbumId },
+                new Album { Title = "ANOTHER  PURCHASE", ForeignAlbumId = OtherAlbumId }));
+
+            var items = _list.Fetch();
+
+            Assert.Equal(2, items.Count);
+            Assert.Contains(items, x => x.Album == "Wobble Game" && x.AlbumMusicBrainzId == AlbumId && x.ArtistMusicBrainzId == ArtistId);
+            Assert.Contains(items, x => x.AlbumMusicBrainzId == OtherAlbumId);
+            Assert.Empty(_info.Logs);
+            _artistInfo.Verify(x => x.GetArtistInfo(ArtistId, 5), Times.Once);
+        }
+
+        [Fact]
+        public void FetchSkipsAmbiguousTitleInMatchedArtistsCatalog()
+        {
+            UseLocalCookie();
+            ServeCollection("""
+                {"items":[{"item_id":10,"item_type":"album","band_name":"Ganja White Night","item_title":"Wobble Game"}]}
+                """);
+            _artists.Setup(x => x.SearchForNewArtist("Ganja White Night")).Returns([Artist("Ganja White Night", ArtistId)]);
+            _albums.Setup(x => x.SearchForNewAlbum("Wobble Game", "Ganja White Night")).Returns([]);
+            _artistInfo.Setup(x => x.GetArtistInfo(ArtistId, 0)).Returns(ArtistCatalog("Ganja White Night", ArtistId,
+                new Album { Title = "Wobble Game", ForeignAlbumId = AlbumId },
+                new Album { Title = " WOBBLE  GAME ", ForeignAlbumId = OtherAlbumId }));
+
+            Assert.Empty(_list.Fetch());
+
+            Assert.Contains("Ganja White Night / Wobble Game (no unique exact album match)", Assert.Single(_info.Logs));
+        }
+
+        [Fact]
+        public void FetchSkipsCatalogFailureAndKeepsOtherPurchases()
+        {
+            UseLocalCookie();
+            ServeCollection("""
+                {"items":[
+                  {"item_id":10,"item_type":"album","band_name":"Ganja White Night","item_title":"Wobble Game"},
+                  {"item_id":20,"item_type":"album","band_name":"Ganja White Night","item_title":"Another Purchase"},
+                  {"item_id":30,"item_type":"album","band_name":"Ganja White Night","item_title":"Matched By Search"}
+                ]}
+                """);
+            _artists.Setup(x => x.SearchForNewArtist("Ganja White Night")).Returns([Artist("Ganja White Night", ArtistId)]);
+            _albums.Setup(x => x.SearchForNewAlbum("Wobble Game", "Ganja White Night")).Returns([]);
+            _albums.Setup(x => x.SearchForNewAlbum("Another Purchase", "Ganja White Night")).Returns([]);
+            _albums.Setup(x => x.SearchForNewAlbum("Matched By Search", "Ganja White Night"))
+                .Returns([Album("Matched By Search", OtherAlbumId, ArtistId)]);
+            _artistInfo.Setup(x => x.GetArtistInfo(ArtistId, 0)).Throws(new SkyHookException("Simulated catalog lookup failure"));
+
+            var item = Assert.Single(_list.Fetch());
+
+            Assert.Equal(OtherAlbumId, item.AlbumMusicBrainzId);
+            var report = Assert.Single(_info.Logs);
+            Assert.Contains("Ganja White Night / Wobble Game (no unique exact album match)", report);
+            Assert.Contains("Ganja White Night / Another Purchase (no unique exact album match)", report);
+            _artistInfo.Verify(x => x.GetArtistInfo(ArtistId, 0), Times.Once);
         }
 
         [Fact]
@@ -370,6 +448,9 @@ namespace Lidarr.Plugin.Bandcamp.Test.ImportLists.Bandcamp
         }
 
         private static Artist Artist(string name, string id) => new() { Name = name, ForeignArtistId = id };
+
+        private static Artist ArtistCatalog(string name, string id, params Album[] albums) =>
+            new() { Name = name, ForeignArtistId = id, Albums = albums.ToList() };
 
         private static Album Album(string title, string id, string artistId) => new()
         {
